@@ -1,0 +1,11 @@
+# Globally skipping issues should be used very sparingly.
+# The ability to skip specific lines is a much
+# preferred method of ignoring issues.
+#
+# If you feel that there is a use case for skipping
+# a specific a test case, you will be required to have
+# PR approval by the perch-homes/security team.
+skips:
+  # Reason: almost always false-positives in our system
+  # https://bandit.readthedocs.io/en/latest/plugins/b105_hardcoded_password_string.html
+  - 'B105'

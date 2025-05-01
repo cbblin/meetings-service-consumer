@@ -1,0 +1,258 @@
+# Python CircleCI 2.0 configuration file
+#
+# Check https://circleci.com/docs/2.0/language-python/ for more details
+#
+version: 2.1
+
+orbs:
+  docker: circleci/docker@0.5.21
+  e2e-tests: orchardhomes/end-to-end-tests@volatile
+  orchard_utils: orchardhomes/orchard-utils@volatile
+
+parameters:
+  is_pre_merge:
+    type: boolean
+    default: false
+  run_e2e_tests:
+    type: boolean
+    default: false
+
+aliases:
+  - &python_version '3.10.9'
+  - &working_directory ~/{{new_application}}
+
+executors:
+  base:
+    docker:
+      - image: cimg/base:stable
+    working_directory: *working_directory
+  docker:
+    parameters:
+      python_version:
+        type: string
+        default: *python_version
+    docker:
+      - image: cimg/python:<< parameters.python_version >>
+    working_directory: *working_directory
+commands:
+  restore_pip:
+    steps:
+      - run:
+          name: Initialize pip
+          command: |
+            pip config set global.extra-index-url https://$ARTIFACTORY_USER:$ARTIFACTORY_TOKEN@$ARTIFACTORY_PATH
+      - run:
+          name: Save python version for pip cache
+          command: |
+            python --version --version | tee python-version.txt
+      - restore_cache:
+          name: Restore pip cache
+          keys:
+            - &pip_cache_key v2-pip-{{ checksum "requirements.txt" }}-{{ checksum "requirements-test.txt" }}--{{ checksum "python-version.txt" }}
+jobs:
+  setup:
+    executor: docker
+    steps:
+      - checkout
+      - restore_pip
+      - run:
+          name: pip install
+          command: |
+            if [[ ! -d "./venv" ]]; then
+              python -m venv venv
+              . venv/bin/activate
+              pip install -r requirements-test.txt
+            else
+              echo "pip dependencies already installed"
+            fi
+      - save_cache:
+          name: Save pip cache
+          paths:
+            - ./venv
+          key: *pip_cache_key
+      - orchard_utils/notify_slack_on_master_failure
+
+  docker_build:
+    executor: base
+    steps:
+      - checkout
+      - setup_remote_docker
+      - orchard_utils/build:
+          application_name: {{new_application_name}}
+          extra_index_url: https://$ARTIFACTORY_USER:$ARTIFACTORY_TOKEN@$ARTIFACTORY_PIP_PATH
+          aws_push_toggle: true
+          redeployment_hook: $CLOUD66_REDEPLOYMENT_HOOK_BASE?services={{new_application_name}}
+      - orchard_utils/store_build_number
+      - orchard_utils/notify_slack_on_master_failure
+
+  docker_build_dev:
+    machine:
+      image: ubuntu-2204:current
+      resource_class: arm.medium
+    steps:
+      - checkout
+      - orchard-utils/build:
+          application_name: {{new_application_name}}
+          extra_index_url: https://$ARTIFACTORY_USER:$ARTIFACTORY_TOKEN@$ARTIFACTORY_PIP_PATH
+          tag_suffix: '.arm'
+
+  bandit:
+    executor: docker
+    steps:
+      - checkout
+      - restore_pip
+      - run:
+          name: Run bandit
+          command: |
+            . venv/bin/activate
+            bandit -r ./{{new_application}} -c .bandit/config.yml
+      - orchard_utils/notify_slack_on_master_failure
+
+  lint:
+    executor: docker
+    steps:
+      - checkout
+      - restore_pip
+      - run:
+          name: Run pylint
+          command: |
+            . venv/bin/activate
+            pylint {{new_application}}
+      - orchard_utils/notify_slack_on_master_failure
+
+  typecheck:
+    executor: docker
+    steps:
+      - checkout
+      - restore_pip
+      - run:
+          name: Run mypy
+          command: |
+            . venv/bin/activate
+            mypy --ignore-missing-imports --disallow-untyped-defs {{new_application}}
+      - orchard_utils/notify_slack_on_master_failure
+
+  unit_test:
+    executor: docker
+    steps:
+      - checkout
+      - restore_pip
+      - run:
+          name: Run unit tests
+          command: |
+            . venv/bin/activate
+            export $(cat .env.test | xargs)
+            python -m pytest ./test --cov --junitxml=test-reports/junit-unit.xml
+      - store_test_results:
+          path: test-reports
+      - orchard_utils/notify_slack_on_master_failure
+
+  build_and_test_passed:
+    executor: base
+    steps:
+      - run:
+          name: Mark CI passed
+          command: |
+            echo "CI Passed"
+
+workflows:
+  build_and_test:
+    when:
+      and:
+        - not: << pipeline.parameters.is_pre_merge >>
+        - not: << pipeline.parameters.run_e2e_tests >>
+    jobs:
+      - setup
+      - docker_build:
+          context:
+            - artifactory-readonly
+            - cloud66-deployment-qa
+            - dockerhub-readwrite
+            - slack-alerting
+      - docker_build_dev:
+          context:
+            - artifactory-readonly
+            - dockerhub-readwrite
+          filters:
+            branches:
+              only: main
+      - bandit:
+          context: slack-alerting
+          requires:
+            - setup
+      - lint:
+          context: slack-alerting
+          requires:
+            - setup
+      - typecheck:
+          context: slack-alerting
+          requires:
+            - setup
+      - unit_test:
+          context: slack-alerting
+          requires:
+            - setup
+      - build_and_test_passed:
+          requires:
+            - docker_build
+            - bandit
+            - lint
+            - typecheck
+            - unit_test
+      - e2e-tests/run_cypress_tests:
+          name: e2e_tests_cypress
+          context: org-global
+          filters:
+            branches:
+              only: main
+          tested_application: {{new_application_name}}
+          requires:
+            - docker_build
+      - orchard_utils/stable_tagging:
+          filters:
+            branches:
+              only: main
+          application_name: {{new_application_name}}
+          context:
+            - artifactory-readonly
+            - dockerhub-readwrite
+            - slack-alerting
+          send_slack_notification: true
+          slack_notification_channel: C080WE79NP4 # homes-ci
+          extra_index_url: https://$ARTIFACTORY_USER:$ARTIFACTORY_TOKEN@$ARTIFACTORY_PIP_PATH
+          requires:
+            - e2e_tests_cypress
+            - build_and_test_passed
+
+  e2e_tests:
+    when:
+      and:
+        - << pipeline.parameters.is_pre_merge >>
+        - << pipeline.parameters.run_e2e_tests >>
+    jobs:
+      - orchard_utils/wait_for_docker_build:
+          name: wait_for_docker_build
+          context:
+            - dockerhub-readwrite
+            - slack-alerting
+          application_name: {{new_application_name}}
+          image_tag: << pipeline.git.revision >>
+      - e2e-tests/run_cypress_tests:
+          name: e2e_tests_cypress
+          context: org-global
+          tested_application: {{new_application_name}}
+          image_name: branch.${CIRCLE_BRANCH//[^[:alnum:]_-]/__}
+          is_pre_merge: << pipeline.parameters.is_pre_merge >>
+          requires:
+            - wait_for_docker_build
+      - orchard_utils/pre_merge:
+          requires:
+            - e2e_tests_cypress
+
+  pre_merge:
+    when:
+      and:
+        - << pipeline.parameters.is_pre_merge >>
+        - not: << pipeline.parameters.run_e2e_tests >>
+    jobs:
+      - orchard_utils/pre_merge

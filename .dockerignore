@@ -1,0 +1,22 @@
+# Environment Files
+.env
+
+# PyCharm Files
+.idea/
+
+# Python Files
+.tox/
+.coverage
+.cache/
+__pycache__/
+{{new_application}}.egg-info/
+test-reports/
+*.pyc
+env/
+
+# Mac
+.DS_Store
+
+# VirtualEnv
+.venv
+
